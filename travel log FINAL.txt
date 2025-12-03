@@ -1,0 +1,1434 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  MapPin, 
+  Search, 
+  Share2, 
+  Plus, 
+  X, 
+  Check, 
+  Clock, 
+  Navigation, 
+  Image as ImageIcon,
+  Settings,
+  List,
+  Upload,
+  Loader2,
+  Heart,
+  AlertCircle,
+  Wand2, 
+  Calendar, 
+  Trash2,
+  Edit,
+  ChevronRight,
+  ClipboardList,
+  Camera,
+  Layers
+} from 'lucide-react';
+
+// --- Configuration ---
+const apiKey = ""; 
+const GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
+
+// --- Theme Definitions ---
+const THEMES = {
+  sakura: { id: 'sakura', name: '櫻花 (Sakura)', bg: 'bg-rose-50', primary: 'bg-rose-400', primaryText: 'text-rose-500', border: 'border-rose-200', accent: 'bg-rose-100', text: 'text-stone-700' },
+  matcha: { id: 'matcha', name: '抹茶 (Matcha)', bg: 'bg-lime-50', primary: 'bg-lime-600', primaryText: 'text-lime-700', border: 'border-lime-200', accent: 'bg-lime-100', text: 'text-stone-700' },
+  ink: { id: 'ink', name: '水墨 (Ink)', bg: 'bg-stone-50', primary: 'bg-stone-800', primaryText: 'text-stone-800', border: 'border-stone-300', accent: 'bg-stone-200', text: 'text-stone-800' }
+};
+
+// Default categories with Emojis
+const DEFAULT_CATEGORIES = [
+  { id: 'restaurant', label: '美食 🍜', icon: Heart },
+  { id: 'shopping', label: '購物 🛍️', icon: Search },
+  { id: 'nightlife', label: '夜店 🥂', icon:  Navigation}, 
+  { id: 'driving', label: '自駕路線 🚗', icon: Navigation },
+  { id: 'culture', label: '文化/溫泉 ⛩️', icon: MapPin },
+];
+
+// --- AI Extraction JSON Schema ---
+const extractionSchema = {
+    type: "ARRAY",
+    description: "A list of travel itinerary items extracted from the image.",
+    items: {
+        type: "OBJECT",
+        properties: {
+            "name": { "type": "STRING", "description": "The name of the location or business. Use the most specific and common name." },
+            "city": { "type": "STRING", "description": "The city or general area where the location is." },
+            "category": { "type": "STRING", "description": "A suitable category for the place. Must be one of the provided available categories." },
+            "hours": { "type": "STRING", "description": "The opening/closing hours, if visible. If not visible, set to empty string." },
+            "notes": { "type": "STRING", "description": "A concise, engaging description or summary of the place from the image content." },
+            "image": { "type": "STRING", "description": "The original image URL (if the input was a URL) or leave this empty string for uploaded images." }
+        },
+        required: ["name", "city", "category"]
+    }
+};
+
+export default function TravelApp() {
+  // --- State Management ---
+  // Initialized to ink
+  const [theme, setTheme] = useState(THEMES.ink); 
+  const [activeTab, setActiveTab] = useState('list'); 
+  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  
+  // New Filter State
+  const [selectedCity, setSelectedCity] = useState('all');
+  const [selectedCategory, setSelectedCategory] = useState('all');
+
+  const [items, setItems] = useState([
+    {
+      id: 1,
+      name: "Club Pulse",
+      city: "首爾 🇰🇷",
+      category: "nightlife",
+      hours: "23:00 - 07:00",
+      images: [
+        "https://placehold.co/600x200/4c4c4c/ffffff?text=Nightlife+Vibe",
+        "https://placehold.co/600x200/222222/ffffff?text=Club+Interior"
+      ],
+      notes: "梨泰院必去，特種兵行程：購物後直接來這裡。",
+      enrichmentStatus: 'manual'
+    },
+    {
+      id: 2,
+      name: "東大門",
+      city: "首爾 🇰🇷",
+      category: "shopping",
+      hours: "00:00 - 10:00 (次日)",
+      images: [
+        "https://placehold.co/600x200/c9d09f/3d3d3d?text=Dongdaemun+Market"
+      ],
+      notes: "深夜血拼聖地，適合狂歡後直接來掃貨！",
+      enrichmentStatus: 'manual'
+    },
+    {
+      id: 3,
+      name: "京都清水寺",
+      city: "京都 🇯🇵",
+      category: "culture",
+      hours: "06:00 - 18:00",
+      images: [
+        "https://placehold.co/600x200/aa0000/ffffff?text=Kiyomizu+Temple"
+      ],
+      notes: "歷史悠久的寺廟，欣賞京都美景的絕佳地點。",
+      enrichmentStatus: 'manual'
+    }
+  ]);
+  
+  const [pendingExtractions, setPendingExtractions] = useState([]);
+  
+  // Daily Planner State
+  const [days, setDays] = useState([
+    { id: 1, name: "Day 1", items: [{ itemId: 1, order: 1 }] },
+    { id: 2, name: "Day 2", items: [{ itemId: 2, order: 1 }, { itemId: 3, order: 2 }] }
+  ]);
+  
+  // UI/Feature States
+  const [addMode, setAddMode] = useState('manual');
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState(null);
+  const [selectedPosterItem, setSelectedPosterItem] = useState(null); 
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editItem, setEditItem] = useState(null);
+  
+  // NEW Gallery State
+  const [isGalleryOpen, setIsGalleryOpen] = useState(false);
+  const [galleryImages, setGalleryImages] = useState([]);
+  const [currentGalleryIndex, setCurrentGalleryIndex] = useState(0);
+
+  // Load selected city from local storage on mount
+  useEffect(() => {
+    const savedCity = localStorage.getItem('selectedCity');
+    if (savedCity) {
+      setSelectedCity(savedCity);
+    }
+  }, []);
+
+  // Save selected city to local storage when it changes
+  useEffect(() => {
+    localStorage.setItem('selectedCity', selectedCity);
+  }, [selectedCity]);
+
+
+  // Form State (for manual add mode)
+  const [formData, setFormData] = useState({
+    name: '', city: '', category: categories[0].id, hours: '', notes: '', images: []
+  });
+
+  // --- Utility Functions ---
+
+  // Converts a File object to a Base64 string
+  const fileToBase64 = (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve(reader.result); // Keep the data URL prefix
+      };
+      reader.onerror = error => reject(error);
+      reader.readAsDataURL(file);
+    });
+  };
+
+  // Handles multiple file uploads and returns Base64 array
+  const handleFileChange = async (files, setter) => {
+    if (!files || files.length === 0) return;
+    setIsProcessing(true);
+    try {
+      const base64Promises = Array.from(files).map(file => fileToBase64(file));
+      const newImages = await Promise.all(base64Promises);
+      setter(prev => ({ ...prev, images: [...prev.images, ...newImages] }));
+    } catch (error) {
+      setErrorMsg("圖片處理失敗，請檢查檔案格式。");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+  
+  const removeImageFromForm = (index, setter, currentData) => {
+    const newImages = currentData.images.filter((_, i) => i !== index);
+    setter(prev => ({ ...prev, images: newImages }));
+  };
+
+  const fetchWithBackoff = async (url, options, retries = 3) => {
+      for (let i = 0; i < retries; i++) {
+          try {
+              const response = await fetch(url, options);
+              if (response.status !== 429 && response.status < 500) return response;
+              await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
+          } catch (error) {
+              if (i === retries - 1) throw error;
+              await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
+          }
+      }
+      throw new Error("API calls failed after multiple retries.");
+  };
+
+  // --- AI Image Extraction Function (ADAPTED for new images structure) ---
+  const handleAIFileUpload = async (e) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    const file = files[0];
+    const mimeType = file.type;
+    
+    if (!mimeType.startsWith('image/')) {
+        setErrorMsg("請上傳圖片文件。");
+        return;
+    }
+    
+    setIsProcessing(true);
+    setErrorMsg(null);
+
+    try {
+      const base64ImageData = await fileToBase64(file);
+      const availableCategories = categories.map(c => c.id).join(', ');
+
+      const systemPrompt = `你是一個專業的旅行文案助理。請根據提供的圖像，提取所有旅行相關的資訊。輸出必須嚴格遵循 JSON Schema 結構。
+        可用類別: ${availableCategories}. 請從中選擇最合適的類別 ID。
+        如果圖像包含多個地點，請將它們作為 JSON 陣列中的獨立物件返回。`;
+
+      const userPrompt = `請從這張圖片中提取所有的地點資訊，並將其格式化為一個 JSON 陣列。`;
+      
+      const payload = {
+          contents: [
+              {
+                  role: "user",
+                  parts: [
+                      { text: userPrompt },
+                      {
+                          inlineData: {
+                              mimeType: mimeType,
+                              data: base64ImageData.split(',')[1] // Send pure Base64 for vision
+                          }
+                      }
+                  ]
+              }
+          ],
+          generationConfig: {
+              responseMimeType: "application/json",
+              responseSchema: extractionSchema
+          },
+          systemInstruction: {
+              parts: [{ text: systemPrompt }]
+          },
+      };
+
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+      const response = await fetchWithBackoff(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) throw new Error("AI 圖像分析服務忙碌或請求失敗。");
+
+      const result = await response.json();
+      const rawJsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+      if (!rawJsonText) throw new Error("AI 未能提取有效的 JSON 數據。");
+      
+      const extractedItems = JSON.parse(rawJsonText);
+      if (!Array.isArray(extractedItems) || extractedItems.length === 0) {
+          throw new Error("AI 未能在圖片中識別出可用的行程項目。");
+      }
+
+      const newItems = extractedItems.map(item => ({
+          id: Date.now() + Math.floor(Math.random() * 1000), 
+          // Adapt single 'image' (URL from AI) to 'images' array. If it's a file upload, 
+          // we use the Base64 of the uploaded image as the cover.
+          images: item.image ? [item.image] : [base64ImageData], 
+          ...item,
+          enrichmentStatus: 'ai_extracted',
+          isSelected: true,
+      }));
+
+      setPendingExtractions(newItems);
+      setActiveTab('review');
+
+    } catch (err) {
+      console.error("AI Image Extraction Error:", err);
+      setErrorMsg(`圖像提取失敗: ${err.message || '請檢查網路連線或圖片內容。'}`);
+    } finally {
+      setIsProcessing(false);
+      e.target.value = null; 
+    }
+  };
+
+  const addToItinerary = (itemsToAdd) => {
+    const finalizedItems = itemsToAdd
+        .filter(item => item.isSelected)
+        .map(({ isSelected, image, ...rest }) => rest); // 'image' is removed, 'images' is kept
+        
+    setItems(prev => [...finalizedItems, ...prev]);
+    setPendingExtractions([]);
+    setActiveTab('list');
+    
+    if (finalizedItems.length === 0) {
+         setErrorMsg("未選擇任何項目。已返回行程庫。");
+         setTimeout(() => setErrorMsg(null), 3000);
+    }
+  };
+
+  // --- CRUD Operations ---
+  const saveEditedItem = (updatedItem) => {
+    setItems(prevItems => prevItems.map(item => 
+      item.id === updatedItem.id ? updatedItem : item
+    ));
+    setEditItem(null);
+    setActiveTab('list');
+  };
+
+  const deleteItem = (itemId) => {
+    if (window.confirm("確定要刪除此行程項目嗎？")) {
+        setItems(prev => prev.filter(item => item.id !== itemId));
+        setDays(prevDays => prevDays.map(day => ({
+            ...day,
+            items: day.items.filter(i => i.itemId !== itemId)
+        })));
+    }
+  };
+
+  // --- Gallery Logic (NEW) ---
+  const openGallery = (images) => {
+    if (images.length === 0) return;
+    setGalleryImages(images);
+    setCurrentGalleryIndex(0);
+    setIsGalleryOpen(true);
+  };
+  
+  const closeGallery = () => {
+    setIsGalleryOpen(false);
+    setGalleryImages([]);
+    setCurrentGalleryIndex(0);
+  };
+
+  const goToNextImage = () => {
+    setCurrentGalleryIndex(prev => (prev + 1) % galleryImages.length);
+  };
+
+  const goToPrevImage = () => {
+    setCurrentGalleryIndex(prev => (prev - 1 + galleryImages.length) % galleryImages.length);
+  };
+
+
+  // --- UI Components ---
+
+  const Header = () => (
+    <header className={`sticky top-0 z-20 ${theme.bg} ${theme.primaryText} p-4 shadow-md flex justify-between items-center transition-colors duration-500`}>
+      <div className="flex items-center space-x-2">
+        <Layers className="w-5 h-5" />
+        <h1 className="text-xl font-serif font-bold tracking-widest">旅 • 行程 PRO</h1>
+      </div>
+      <button onClick={() => setActiveTab(activeTab === 'settings' ? 'list' : 'settings')} className="p-2 rounded-full hover:bg-black/5">
+        <Settings className="w-5 h-5" />
+      </button>
+    </header>
+  );
+
+  // --- ListView (Updated with City & Category Filters) ---
+  const ListView = () => {
+    
+    // Derived state for filtering
+    const allCities = [...new Set(items.map(i => i.city))];
+    
+    const cityFilteredItems = items.filter(i => selectedCity === 'all' || i.city === selectedCity);
+    
+    const finalFilteredItems = cityFilteredItems
+      .filter(i => selectedCategory === 'all' || i.category === selectedCategory)
+      .filter(i => 
+        i.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        i.notes.toLowerCase().includes(searchQuery.toLowerCase())
+      );
+      
+    // Effect to reset category filter when city changes
+    useEffect(() => {
+        // If a city is selected, ensure the category is valid for that city, or reset.
+        if (selectedCity !== 'all' && selectedCategory !== 'all') {
+            const hasItems = cityFilteredItems.some(i => i.category === selectedCategory);
+            if (!hasItems) {
+                // This logic might reset the category even if the item is present, 
+                // but we let it be for robust filtering.
+            }
+        }
+    }, [selectedCity, items]);
+
+    // Use a small map for city emojis
+    const getCityEmoji = (city) => {
+        if (city.includes('🇰🇷')) return '🇰🇷';
+        if (city.includes('🇯🇵')) return '🇯🇵';
+        if (city.includes('🇲🇴')) return '🇲🇴';
+        return '📍';
+    }
+
+    // SAFE FIX: Use a simple regex to strip common emojis used as flag, 
+    // avoiding the complex Unicode property regex that caused the white screen.
+    const getCleanCityName = (city) => {
+        return city.replace(/(🇰🇷|🇯🇵|🇲🇴|📍)/g, '').trim();
+    }
+
+
+    return (
+      <div className="pb-24 pt-4 animate-fade-in">
+        {/* Search Bar */}
+        <div className="p-4 pt-0 sticky top-14 bg-white/90 backdrop-blur-sm z-10 border-b border-gray-100">
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+            <input
+              type="text"
+              placeholder="搜尋名稱或備註..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full p-3 pl-10 bg-gray-100 rounded-xl focus:ring-2 focus:ring-gray-300 outline-none text-sm"
+            />
+          </div>
+        </div>
+        
+        {/* City Filter Chips */}
+        <div className="flex overflow-x-auto px-4 py-2 space-x-3 no-scrollbar border-b border-gray-100">
+          <button
+            onClick={() => { setSelectedCity('all'); setSelectedCategory('all'); }}
+            className={`flex items-center space-x-1 px-4 py-2 rounded-full whitespace-nowrap text-sm font-medium transition-all ${
+              selectedCity === 'all' 
+                ? `${theme.primary} text-white shadow-md` 
+                : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+            }`}
+          >
+            <List className="w-3 h-3" />
+            <span>所有城市 ({items.length})</span>
+          </button>
+          {allCities.map(city => {
+            const isActive = selectedCity === city;
+            const count = items.filter(i => i.city === city).length;
+            return (
+              <button
+                key={city}
+                onClick={() => setSelectedCity(city)}
+                className={`flex items-center space-x-1 px-4 py-2 rounded-full whitespace-nowrap text-sm font-medium transition-all ${
+                  isActive 
+                    ? `${theme.primary} text-white shadow-md` 
+                    : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+                }`}
+              >
+                {/* Use the safe function here */}
+                <span>{getCityEmoji(city)} {getCleanCityName(city)} ({count})</span>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Category Filter Chips */}
+        <div className="flex overflow-x-auto px-4 py-2 space-x-3 no-scrollbar border-b border-gray-100">
+          <button
+            onClick={() => setSelectedCategory('all')}
+            className={`flex items-center space-x-1 px-4 py-2 rounded-full whitespace-nowrap text-sm font-medium transition-all ${
+              selectedCategory === 'all' 
+                ? `${theme.primary} text-white shadow-md` 
+                : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+            }`}
+          >
+            <List className="w-3 h-3" />
+            <span>所有類別 ({cityFilteredItems.length})</span>
+          </button>
+          {categories.map(cat => {
+            const Icon = cat.icon;
+            const isActive = selectedCategory === cat.id;
+            const count = cityFilteredItems.filter(i => i.category === cat.id).length;
+            if (count === 0 && selectedCategory !== cat.id) return null;
+            return (
+              <button
+                key={cat.id}
+                onClick={() => setSelectedCategory(cat.id)}
+                className={`flex items-center space-x-1 px-4 py-2 rounded-full whitespace-nowrap text-sm font-medium transition-all ${
+                  isActive 
+                    ? `${theme.primary} text-white shadow-md` 
+                    : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                <span>{cat.label} ({count})</span>
+              </button>
+            )
+          })}
+        </div>
+
+
+        {/* List */}
+        <div className="px-4 space-y-6 mt-6">
+          {finalFilteredItems.length === 0 ? (
+            <div className="text-center py-10 text-gray-400">
+              <p>{searchQuery ? `找不到與 "${searchQuery}" 相關的項目。` : "在當前篩選條件下沒有找到行程項目"}</p>
+              <button onClick={() => setActiveTab('add')} className={`mt-4 text-sm ${theme.primaryText} underline`}>
+                去新增一個？
+              </button>
+            </div>
+          ) : (
+            finalFilteredItems.map(item => {
+              const categoryLabel = categories.find(c => c.id === item.category)?.label || item.category;
+              const coverImage = item.images && item.images.length > 0 ? item.images[0] : null;
+
+              return (
+                <div key={item.id} className="bg-white rounded-2xl shadow-md border border-gray-100 overflow-hidden group hover:shadow-xl transition-shadow">
+                  {/* Image Placeholder/Cover Image */}
+                  <div className="h-32 w-full flex items-center justify-center relative bg-gray-100 cursor-pointer"
+                       onClick={() => openGallery(item.images)}>
+                    {coverImage ? (
+                      <img 
+                        src={coverImage} 
+                        alt={item.name} 
+                        className="w-full h-full object-cover"
+                        onError={(e) => { e.target.onerror = null; e.target.src="https://placehold.co/600x200/cccccc/3d3d3d?text=Image+Missing"; }}
+                      />
+                    ) : (
+                      <ImageIcon className={`w-12 h-12 opacity-40 ${theme.primaryText}`} />
+                    )}
+                    <span className="absolute top-3 left-3 bg-white/90 backdrop-blur px-2 py-1 rounded text-[10px] font-bold tracking-widest uppercase shadow-sm">
+                      {item.city}
+                    </span>
+                    {item.images.length > 1 && (
+                         <span className="absolute bottom-2 right-2 flex items-center bg-black/60 text-white text-xs px-2 py-1 rounded-full">
+                            <Camera className="w-3 h-3 mr-1" />
+                            {item.images.length}
+                         </span>
+                    )}
+                  </div>
+                  
+                  <div className="p-5">
+                    <div className="flex justify-between items-start mb-2">
+                      <h3 className="font-bold text-xl text-gray-800 font-serif">{item.name}</h3>
+                      <span className={`text-[10px] px-2 py-1 rounded-full ${theme.bg} ${theme.primaryText} border ${theme.border} whitespace-nowrap`}>
+                         {categoryLabel}
+                      </span>
+                    </div>
+
+                    {item.hours && (
+                      <div className="flex items-center text-xs text-gray-500 mb-3">
+                        <Clock className="w-3 h-3 mr-1" />
+                        {item.hours}
+                      </div>
+                    )}
+
+                    <p className="text-sm text-gray-600 leading-relaxed mb-4 line-clamp-3">
+                      {item.notes}
+                    </p>
+
+                    <div className="flex flex-wrap gap-2 justify-between border-t border-gray-50 pt-4 mt-2">
+                      <div className="flex space-x-1">
+                        <button 
+                          onClick={() => openDetailView(item)}
+                          className={`p-2 rounded-full hover:bg-gray-100 ${theme.primaryText} transition-colors`}
+                          title="Share Poster / Detail"
+                        >
+                          <Share2 className="w-5 h-5" />
+                        </button>
+                      </div>
+
+                      <div className="flex space-x-1">
+                        <button 
+                          onClick={() => setEditItem(item)}
+                          className="p-2 rounded-full hover:bg-gray-100 text-gray-500 transition-colors"
+                          title="Edit"
+                        >
+                          <Edit className="w-5 h-5" />
+                        </button>
+                        <button 
+                          onClick={() => deleteItem(item.id)}
+                          className="p-2 rounded-full hover:bg-red-100 text-red-500 transition-colors"
+                          title="Delete"
+                        >
+                          <Trash2 className="w-5 h-5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </div>
+      </div>
+    );
+  };
+  
+  // --- ManualAddForm (Updated for Multi-Image) ---
+  const ManualAddForm = () => {
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        setItems(prev => [{ ...formData, id: Date.now(), enrichmentStatus: 'manual' }, ...prev]);
+        setFormData({ name: '', city: '', category: categories[0].id, hours: '', notes: '', images: [] });
+        setActiveTab('list');
+    };
+
+    return (
+        <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-gray-500 mb-1">名稱</label>
+              <input required type="text" name="name" value={formData.name} onChange={(e) => setFormData({...formData, name: e.target.value})} className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none" placeholder="例如: Club Public" />
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1">城市 (含 Emoji)</label>
+                <input required type="text" name="city" value={formData.city} onChange={(e) => setFormData({...formData, city: e.target.value})} className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none" placeholder="例如: 首爾 🇰🇷" />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1">類別</label>
+                <select name="category" value={formData.category} onChange={(e) => setFormData({...formData, category: e.target.value})} className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none appearance-none">
+                  {categories.map(c => (<option key={c.id} value={c.id}>{c.label}</option>))}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-gray-500 mb-1">營業時間</label>
+              <input type="text" name="hours" value={formData.hours} onChange={(e) => setFormData({...formData, hours: e.target.value})} className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none" placeholder="例如: 22:00 - 06:00" />
+            </div>
+
+            {/* NEW: Image Upload Section */}
+            <div>
+                <label className="block text-xs font-bold text-gray-500 mb-1">上傳圖片 (可多張)</label>
+                <input 
+                    type="file" 
+                    accept="image/png, image/jpeg"
+                    multiple
+                    onChange={(e) => handleFileChange(e.target.files, setFormData, formData)}
+                    className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-rose-50 file:text-rose-700 hover:file:bg-rose-100"
+                    disabled={isProcessing}
+                />
+            </div>
+            
+            {/* Image Preview */}
+            {formData.images.length > 0 && (
+                <div className="flex flex-wrap gap-2 mt-2 p-3 bg-gray-50 rounded-xl">
+                    {formData.images.map((imgBase64, index) => (
+                        <div key={index} className="relative w-20 h-20 rounded-lg overflow-hidden border border-gray-200">
+                            <img src={imgBase64} alt={`Preview ${index}`} className="w-full h-full object-cover" />
+                            <button
+                                type="button"
+                                onClick={() => removeImageFromForm(index, setFormData, formData)}
+                                className="absolute top-0 right-0 p-1 bg-red-500 text-white rounded-bl-lg text-[10px] opacity-80 hover:opacity-100"
+                            >
+                                <X className="w-3 h-3" />
+                            </button>
+                        </div>
+                    ))}
+                </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold text-gray-500 mb-1">備註 / 文案</label>
+              <textarea name="notes" value={formData.notes} onChange={(e) => setFormData({...formData, notes: e.target.value})} className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none h-24" placeholder="寫點什麼..." />
+            </div>
+            <button type="submit" className={`w-full py-4 mt-4 rounded-xl ${theme.primary} text-white font-bold text-lg shadow-lg active:scale-95 transition-transform`} disabled={isProcessing}>發佈行程</button>
+        </form>
+    );
+  };
+  
+  // --- EditView (Updated for Multi-Image) ---
+  const EditView = () => {
+    if (!editItem) return null;
+    
+    const [localEditData, setLocalEditData] = useState(editItem);
+
+    const handleChange = (e) => {
+        const { name, value } = e.target;
+        setLocalEditData(prev => ({ ...prev, [name]: value }));
+    };
+    
+    const handleEditFileChange = (e) => {
+      handleFileChange(e.target.files, setLocalEditData, localEditData);
+    };
+
+    const handleEditRemoveImage = (index) => {
+      removeImageFromForm(index, setLocalEditData, localEditData);
+    };
+
+
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        saveEditedItem(localEditData);
+    };
+
+    return (
+      <div className="p-4 pb-24 animate-fade-in h-full overflow-y-auto">
+        <h2 className="text-2xl font-serif mb-6 text-gray-800">編輯行程：{editItem.name}</h2>
+        
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-bold text-gray-500 mb-1">名稱</label>
+            <input 
+              required
+              type="text" 
+              name="name"
+              value={localEditData.name}
+              onChange={handleChange}
+              className="w-full p-3 bg-white border border-gray-200 rounded-xl focus:ring-2 ring-gray-200 outline-none"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-gray-500 mb-1">城市 (含 Emoji)</label>
+              <input 
+                required
+                type="text" 
+                name="city"
+                value={localEditData.city}
+                onChange={handleChange}
+                className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-gray-500 mb-1">類別</label>
+              <select 
+                name="category"
+                value={localEditData.category}
+                onChange={handleChange}
+                className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none appearance-none"
+              >
+                {categories.map(c => (
+                  <option key={c.id} value={c.id}>{c.label}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-gray-500 mb-1">營業時間</label>
+            <input 
+              type="text" 
+              name="hours"
+              value={localEditData.hours}
+              onChange={handleChange}
+              className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none"
+            />
+          </div>
+          
+          {/* NEW: Image Upload Section for Edit */}
+          <div>
+              <label className="block text-xs font-bold text-gray-500 mb-1">上傳圖片 (可多張)</label>
+              <input 
+                  type="file" 
+                  accept="image/png, image/jpeg"
+                  multiple
+                  onChange={handleEditFileChange}
+                  className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-rose-50 file:text-rose-700 hover:file:bg-rose-100"
+                  disabled={isProcessing}
+              />
+          </div>
+          
+          {/* Image Preview for Edit */}
+          {localEditData.images.length > 0 && (
+              <div className="flex flex-wrap gap-2 mt-2 p-3 bg-gray-50 rounded-xl">
+                  {localEditData.images.map((imgBase64, index) => (
+                      <div key={index} className="relative w-20 h-20 rounded-lg overflow-hidden border border-gray-200">
+                          <img src={imgBase64} alt={`Preview ${index}`} className="w-full h-full object-cover" />
+                          <button
+                              type="button"
+                              onClick={() => handleEditRemoveImage(index)}
+                              className="absolute top-0 right-0 p-1 bg-red-500 text-white rounded-bl-lg text-[10px] opacity-80 hover:opacity-100"
+                          >
+                              <X className="w-3 h-3" />
+                          </button>
+                      </div>
+                  ))}
+              </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-bold text-gray-500 mb-1">備註 / 文案</label>
+            <textarea 
+              name="notes"
+              value={localEditData.notes}
+              onChange={handleChange}
+              className="w-full p-3 bg-white border border-gray-200 rounded-xl outline-none h-32"
+            />
+          </div>
+          <button 
+            type="submit" 
+            className={`w-full py-4 mt-4 rounded-xl ${theme.primary} text-white font-bold text-lg shadow-lg active:scale-95 transition-transform`}
+          >
+            <Check className="w-5 h-5 inline mr-2" /> 保存更改
+          </button>
+          <button 
+            type="button" 
+            onClick={() => setEditItem(null) || setActiveTab('list')}
+            className="w-full py-3 mt-2 rounded-xl bg-gray-200 text-gray-700 font-bold text-lg active:scale-95 transition-transform"
+          >
+            取消
+          </button>
+        </form>
+      </div>
+    );
+  };
+
+  const openDetailView = (item) => {
+    setSelectedPosterItem(item);
+    setActiveTab('poster');
+  };
+
+
+  // --- Render Logic ---
+  const currentView = () => {
+    if (editItem) return <EditView />;
+    
+    switch (activeTab) {
+      case 'list':
+        return <ListView />;
+      case 'add':
+        // Reuse the add form with the AI option
+        return (
+           <div className="p-4 pb-24">
+             <h2 className="text-2xl font-serif mb-6 text-gray-800">新增行程</h2>
+             <div className="flex p-1 bg-gray-100 rounded-lg mb-6">
+                <button 
+                  onClick={() => setAddMode('manual')}
+                  className={`flex-1 py-2 rounded-md text-sm font-medium transition-all ${addMode === 'manual' ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+                >
+                  手動輸入 (多圖)
+                </button>
+                <button 
+                  onClick={() => { setAddMode('ai'); setErrorMsg(null); }}
+                  className={`flex-1 py-2 rounded-md text-sm font-medium transition-all ${addMode === 'ai' ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+                  disabled={isProcessing}
+                >
+                  AI 圖像擷取
+                </button>
+             </div>
+             {addMode === 'manual' ? (
+                <ManualAddForm />
+             ) : (
+                <AIAddDemo handleAIFileUpload={handleAIFileUpload} isProcessing={isProcessing} errorMsg={errorMsg} theme={theme} />
+             )}
+           </div>
+        );
+      case 'review':
+        return <ExtractionReview theme={theme} categories={categories} reviewItems={pendingExtractions} setReviewItems={setPendingExtractions} addToItinerary={addToItinerary} setActiveTab={setActiveTab} setErrorMsg={setErrorMsg} />;
+      case 'planner':
+        return <PlannerView days={days} items={items} setDays={setDays} categories={categories} openDetailView={openDetailView} theme={theme} setErrorMsg={setErrorMsg} deleteItem={deleteItem} />;
+      case 'settings':
+        // Pass setTheme to SettingsView
+        return <SettingsView theme={theme} setTheme={setTheme} categories={categories} setCategories={setCategories} setErrorMsg={setErrorMsg} />;
+      case 'poster':
+        // Pass gallery controls to PosterView
+        return <PosterView 
+                  selectedItem={selectedPosterItem} 
+                  setActiveTab={setActiveTab} 
+                  theme={theme} 
+                  categories={categories} 
+                  openGallery={openGallery}
+               />;
+      default:
+        return <ListView />;
+    }
+  };
+
+  return (
+    <div className={`min-h-screen ${theme.bg} ${theme.text} font-sans transition-colors duration-500 relative`}>
+      {activeTab !== 'poster' && <Header />}
+      
+      <main className="max-w-md mx-auto relative h-full min-h-[calc(100vh-80px)] bg-white/70 backdrop-blur-sm shadow-xl border-x border-white/50">
+        {/* Render the current view/tab content */}
+        {currentView()}
+      </main>
+
+      {activeTab !== 'poster' && <NavigationBar activeTab={activeTab} setActiveTab={setActiveTab} theme={theme} />}
+      
+      {/* NEW: Gallery Modal */}
+      <GalleryView 
+        isOpen={isGalleryOpen} 
+        images={galleryImages} 
+        currentIndex={currentGalleryIndex}
+        onClose={closeGallery}
+        onNext={goToNextImage}
+        onPrev={goToPrevImage}
+      />
+      
+      <style>{`
+        .min-h-\[calc\(100vh-80px\)\] { min-height: calc(100vh - 80px); }
+        .hide-scrollbar::-webkit-scrollbar { display: none; }
+        .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        .writing-vertical-rl { writing-mode: vertical-rl; }
+        @keyframes fade-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fade-in 0.3s ease-out forwards; }
+        .pb-safe { padding-bottom: env(safe-area-inset-bottom); }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+      `}</style>
+    </div>
+  );
+}
+
+// --- NavigationBar Component ---
+const NavigationBar = ({ activeTab, setActiveTab, theme }) => (
+    <nav className={`fixed bottom-0 w-full ${theme.bg} border-t ${theme.border} pb-safe flex justify-around items-center p-3 z-30 transition-colors duration-500 max-w-md mx-auto`}>
+      <button 
+        onClick={() => setActiveTab('list')}
+        className={`flex flex-col items-center ${activeTab === 'list' ? theme.primaryText : 'text-gray-400'}`}
+      >
+        <List className="w-6 h-6" />
+        <span className="text-xs mt-1">行程庫</span>
+      </button>
+      
+      <button 
+        onClick={() => setActiveTab('planner')}
+        className={`flex flex-col items-center ${activeTab === 'planner' ? theme.primaryText : 'text-gray-400'}`}
+      >
+        <Calendar className="w-6 h-6" />
+        <span className="text-xs mt-1">規劃</span>
+      </button>
+      
+      <button 
+        onClick={() => setActiveTab('add')}
+        className={`flex flex-col items-center justify-center w-14 h-14 -mt-8 rounded-full shadow-lg ${theme.primary} text-white transition-transform active:scale-95`}
+      >
+        <Plus className="w-8 h-8" />
+      </button>
+
+      <button 
+        onClick={() => setActiveTab('settings')} 
+        className={`flex flex-col items-center ${activeTab === 'settings' ? theme.primaryText : 'text-gray-400'}`}
+      >
+        <Settings className="w-6 h-6" />
+        <span className="text-xs mt-1">設置</span>
+      </button>
+    </nav>
+);
+
+// --- GalleryView Component (NEW) ---
+const GalleryView = ({ isOpen, images, currentIndex, onClose, onNext, onPrev }) => {
+    if (!isOpen || images.length === 0) return null;
+
+    return (
+        <div className="fixed inset-0 z-[100] bg-black/95 flex items-center justify-center p-4">
+            {/* Close Button */}
+            <button 
+                onClick={onClose}
+                className="absolute top-4 right-4 text-white/70 hover:text-white transition-colors z-50 p-2"
+            >
+                <X className="w-8 h-8" />
+            </button>
+            
+            {/* Image */}
+            <div className="relative w-full h-full max-w-lg max-h-lg flex items-center justify-center">
+                <img 
+                    src={images[currentIndex]} 
+                    alt={`Gallery Image ${currentIndex + 1}`} 
+                    className="max-w-full max-h-full object-contain rounded-lg shadow-2xl"
+                />
+
+                {/* Navigation (Only show if multiple images) */}
+                {images.length > 1 && (
+                    <>
+                        <button 
+                            onClick={onPrev}
+                            className="absolute left-0 top-1/2 transform -translate-y-1/2 p-3 bg-black/30 hover:bg-black/50 text-white rounded-r-lg transition-colors z-40"
+                        >
+                            <ChevronRight className="w-6 h-6 transform rotate-180" />
+                        </button>
+                        <button 
+                            onClick={onNext}
+                            className="absolute right-0 top-1/2 transform -translate-y-1/2 p-3 bg-black/30 hover:bg-black/50 text-white rounded-l-lg transition-colors z-40"
+                        >
+                            <ChevronRight className="w-6 h-6" />
+                        </button>
+                        {/* Counter */}
+                        <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2 bg-black/50 text-white text-xs px-3 py-1 rounded-full">
+                            {currentIndex + 1} / {images.length}
+                        </div>
+                    </>
+                )}
+            </div>
+        </div>
+    );
+};
+
+
+// --- PosterView Component (Updated to open Gallery) ---
+const PosterView = ({ selectedItem: item, setActiveTab, theme, categories, openGallery }) => {
+    if (!item) return null;
+    const categoryLabel = categories.find(c => c.id === item.category)?.label || item.category;
+    const coverImage = item.images && item.images.length > 0 ? item.images[0] : null;
+
+    return (
+      <div className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4 animate-fade-in">
+        <button 
+          onClick={() => setActiveTab('planner')} // Changed from 'list' for planner detail context
+          className="absolute top-4 right-4 text-white/50 hover:text-white transition-colors"
+        >
+          <X className="w-8 h-8" />
+        </button>
+
+        <div className="max-w-sm w-full bg-[#fdfbf7] p-6 rounded-sm shadow-2xl relative overflow-hidden">
+          {/* Decorative Pattern */}
+          <div className={`absolute top-0 left-0 w-full h-2 ${theme.primary}`}></div>
+
+          <div className="text-center mt-4 mb-8">
+            <span className="writing-vertical-rl text-xs tracking-[0.2em] text-gray-400 font-serif">
+              TRAVEL ITINERARY
+            </span>
+            <h2 className="text-3xl font-serif font-bold text-gray-800 mt-2 mb-1">{item.name}</h2>
+            <p className="text-xs uppercase tracking-widest text-gray-500">{item.city} • {categoryLabel}</p>
+          </div>
+
+          <div className="aspect-square w-full bg-gray-200 mb-8 flex items-center justify-center relative overflow-hidden rounded-sm cursor-pointer"
+               onClick={() => openGallery(item.images)}>
+             {coverImage ? (
+                <img 
+                    src={coverImage} 
+                    alt={item.name} 
+                    className="w-full h-full object-cover"
+                    onError={(e) => { e.target.onerror = null; e.target.src="https://placehold.co/600x400/cccccc/3d3d3d?text=Image+Error"; }}
+                />
+             ) : (
+                <ImageIcon className={`w-16 h-16 ${theme.primaryText} opacity-30`} />
+             )}
+             {item.images.length > 1 && (
+                 <span className="absolute bottom-2 right-2 flex items-center bg-black/60 text-white text-xs px-2 py-1 rounded-full">
+                    <Camera className="w-3 h-3 mr-1" />
+                    {item.images.length} 張圖片 (點擊查看)
+                 </span>
+             )}
+          </div>
+
+          <div className="space-y-4 text-center px-4">
+             {item.hours && (
+               <div className="flex items-center justify-center text-xs text-gray-500 border-b border-dashed border-gray-200 pb-4">
+                 <Clock className="w-3 h-3 mr-2" />
+                 <span>OPEN: {item.hours}</span>
+               </div>
+             )}
+             <p className="text-sm font-serif text-gray-700 leading-7 text-justify">
+               {item.notes || "No description provided."}
+             </p>
+          </div>
+
+          <div className="mt-12 flex justify-center pb-4">
+             <div className="text-[10px] text-gray-400 text-center">
+               <p>SAVED BY</p>
+               <div className="w-full h-px bg-gray-200 my-1"></div>
+               <p>TRAVEL PLANNER PRO</p>
+             </div>
+          </div>
+          
+          <div className="absolute bottom-0 left-0 w-full bg-gray-50 p-3 text-center">
+             <p className="text-[10px] text-gray-400">點擊 X 離開 (Tap X to close)</p>
+          </div>
+        </div>
+      </div>
+    );
+  };
+  
+// --- Other Components (Moved outside for cleaner export) ---
+
+const AIAddDemo = ({ handleAIFileUpload, isProcessing, errorMsg, theme }) => (
+    <div className="space-y-6">
+         <div className={`border-2 border-dashed ${theme.border} rounded-2xl p-8 text-center bg-white/50 relative overflow-hidden transition-colors ${isProcessing ? 'bg-white' : 'hover:bg-white'}`}>
+           <input 
+             type="file" 
+             accept="image/png, image/jpeg"
+             onChange={handleAIFileUpload}
+             className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+             disabled={isProcessing}
+           />
+           {isProcessing ? (
+             <div className="flex flex-col items-center py-4">
+               <Loader2 className={`w-10 h-10 ${theme.primaryText} animate-spin mb-2`} />
+               <p className="text-gray-500 font-serif">正在讀取圖像內容...</p>
+               <p className="text-xs text-gray-400 mt-1">請等待 AI 分析資訊...</p>
+             </div>
+           ) : (
+             <div className="flex flex-col items-center py-4">
+               <Upload className={`w-10 h-10 ${theme.primaryText} mb-2 opacity-50`} />
+               <p className="text-gray-600 font-medium">點擊上傳截圖 (僅限單張圖片)</p>
+               <p className="text-xs text-gray-400 mt-1">AI 會自動從圖片中提取地點、類別和筆記。</p>
+             </div>
+           )}
+         </div>
+         {errorMsg && (
+           <div className="bg-red-50 text-red-500 p-4 rounded-xl flex items-center text-sm">
+             <AlertCircle className="w-5 h-5 mr-2 flex-shrink-0" />
+             <span>{errorMsg}</span>
+           </div>
+         )}
+    </div>
+);
+
+const ExtractionReview = ({ theme, categories, reviewItems, setReviewItems, addToItinerary, setActiveTab, setErrorMsg }) => {
+    
+    const toggleSelection = (id) => {
+        setReviewItems(prev => prev.map(item => 
+            item.id === id ? { ...item, isSelected: !item.isSelected } : item
+        ));
+    };
+
+    const selectedCount = reviewItems.filter(item => item.isSelected).length;
+
+    const handleConfirm = () => {
+        addToItinerary(reviewItems);
+    };
+
+    if (reviewItems.length === 0) {
+        return (
+            <div className="p-4 pb-24 text-center text-gray-500">
+                <p>無待審核項目。</p>
+                <button onClick={() => setActiveTab('add')} className={`mt-4 text-sm ${theme.primaryText} underline`}>
+                    返回新增頁面
+                </button>
+            </div>
+        );
+    }
+    
+    return (
+      <div className="p-4 pb-36 animate-fade-in h-full overflow-y-auto">
+        <h2 className="text-2xl font-serif mb-2 text-gray-800 flex items-center">
+            <Wand2 className={`w-6 h-6 mr-2 ${theme.primaryText}`} /> AI 提取審核 ({reviewItems.length})
+        </h2>
+        <p className="text-sm text-gray-500 mb-6">請選擇您要保留並匯入行程庫的項目。</p>
+        
+        <div className="space-y-4">
+          {reviewItems.map(item => {
+            const categoryLabel = categories.find(c => c.id === item.category)?.label || item.category;
+            return (
+              <div 
+                key={item.id} 
+                className={`flex items-start p-4 rounded-xl shadow-sm transition-all cursor-pointer ${
+                  item.isSelected ? `${theme.accent} border-2 ${theme.border}` : 'bg-white border border-gray-100 hover:bg-gray-50'
+                }`}
+                onClick={() => toggleSelection(item.id)}
+              >
+                <div className={`w-6 h-6 rounded-full border-2 flex-shrink-0 mt-0.5 mr-3 transition-colors ${
+                  item.isSelected ? `${theme.primary} border-transparent` : 'border-gray-300'
+                }`}>
+                  {item.isSelected && <Check className="w-5 h-5 text-white" />}
+                </div>
+
+                <div className="flex-grow">
+                  <div className="flex justify-between items-start">
+                    <h3 className="font-bold text-base text-gray-800 line-clamp-1">{item.name}</h3>
+                    <span className={`text-[10px] px-2 py-0.5 rounded-full whitespace-nowrap ml-2 ${theme.bg} ${theme.primaryText} border ${theme.border}`}>
+                       {categoryLabel}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {item.city} {item.hours ? `• ${item.hours}` : ''}
+                  </p>
+                  <p className="text-xs text-gray-600 mt-2 line-clamp-2 italic">
+                     備註: {item.notes || 'AI 未提供備註'}
+                  </p>
+                </div>
+                
+                <button 
+                    onClick={(e) => { e.stopPropagation(); setReviewItems(prev => prev.filter(i => i.id !== item.id)); }}
+                    className="p-1 ml-3 rounded-full text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors flex-shrink-0"
+                >
+                    <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+
+        <div className="fixed bottom-0 left-0 w-full max-w-md mx-auto p-4 bg-white/95 backdrop-blur-sm shadow-2xl border-t border-gray-100 z-30">
+          <button 
+            onClick={handleConfirm}
+            disabled={selectedCount === 0}
+            className={`w-full py-3 rounded-xl ${theme.primary} text-white font-bold text-lg shadow-lg active:scale-95 transition-transform disabled:opacity-50`}
+          >
+            <Check className="w-5 h-5 inline mr-2" /> 匯入選定的 {selectedCount} 個項目
+          </button>
+          <button 
+            onClick={() => setReviewItems([]) || setActiveTab('add')}
+            className="w-full py-3 mt-2 rounded-xl bg-gray-200 text-gray-700 font-bold text-lg active:scale-95 transition-transform"
+          >
+            <X className="w-5 h-5 inline mr-2" /> 取消並返回
+          </button>
+        </div>
+      </div>
+    );
+};
+
+const PlannerView = ({ days, items, setDays, categories, openDetailView, theme, setErrorMsg, deleteItem }) => {
+    const plannedItemIds = days.flatMap(day => day.items.map(i => i.itemId));
+    const availableItems = items.filter(i => !plannedItemIds.includes(i.id));
+
+    const getItemDetails = (itemId) => items.find(i => i.id === itemId);
+    
+    const handleItemClick = (item) => {
+        openDetailView(item); // Now opens PosterView with full detail
+    };
+    
+    const addDay = () => {
+        const newDayId = days.length > 0 ? Math.max(...days.map(d => d.id)) + 1 : 1;
+        const newDayName = `Day ${newDayId}`;
+        setDays(prev => [...prev, { id: newDayId, name: newDayName, items: [] }]);
+    };
+    
+    const removeDay = (dayId) => {
+        if (days.length <= 1) {
+            setErrorMsg("至少要保留一天行程！");
+            setTimeout(() => setErrorMsg(null), 3000);
+            return;
+        }
+        setDays(prev => prev.filter(d => d.id !== dayId));
+    };
+
+    const addItemToDay = (itemId, dayId) => {
+        const currentDay = days.find(d => d.id === dayId);
+        if (currentDay && !currentDay.items.some(i => i.itemId === itemId)) {
+            const newOrder = currentDay.items.length + 1;
+            
+            // Remove from all other days first (assuming an item can only be on one day)
+            setDays(prevDays => prevDays.map(day => ({
+                ...day,
+                items: day.items.filter(i => i.itemId !== itemId)
+            })));
+
+            // Then add to the selected day
+            setDays(prevDays => prevDays.map(day => 
+                day.id === dayId 
+                    ? { ...day, items: [...day.items, { itemId, order: newOrder }] }
+                    : day
+            ));
+        }
+    };
+
+    const removeItemFromDay = (itemId, dayId) => {
+        setDays(prevDays => prevDays.map(day => 
+            day.id === dayId 
+                ? { ...day, items: day.items.filter(i => i.itemId !== itemId) }
+                : day
+        ));
+    };
+
+
+    return (
+      <div className="pb-24 pt-4 animate-fade-in h-full overflow-y-auto">
+        <h2 className="text-2xl font-serif px-4 mb-4 text-gray-800">每日行程規劃</h2>
+        <p className="text-sm text-gray-500 px-4 mb-4">將行程庫中的地點分配到每天的行程中。</p>
+        
+        {/* Available Items List */}
+        <div className={`mx-4 p-4 mb-6 rounded-xl border-2 ${theme.border} ${theme.accent}`}>
+            <h3 className="text-sm font-bold text-gray-600 mb-3 flex items-center">
+                <ClipboardList className="w-4 h-4 mr-2" />
+                行程庫中未規劃項目 ({availableItems.length})
+            </h3>
+            <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto p-1 hide-scrollbar">
+                {availableItems.length === 0 && <p className="text-xs text-gray-500 italic">所有項目都已規劃。</p>}
+                {availableItems.map(item => (
+                    <div 
+                        key={item.id} 
+                        className={`text-xs px-3 py-1 rounded-full bg-white shadow-sm border ${theme.border} text-gray-700 cursor-pointer`}
+                        title={`將 ${item.name} 加入每日行程`}
+                        // Placeholder for visual appeal
+                        onClick={() => { /* Hint for drag/drop */ }}
+                    >
+                        {item.name} ({categories.find(c => c.id === item.category)?.label.split(' ')[0] || item.category})
+                    </div>
+                ))}
+            </div>
+        </div>
+
+        {/* Daily Schedule */}
+        <div className="space-y-6 px-4">
+            {days.map((day, dayIndex) => (
+                <div key={day.id} className="bg-white p-5 rounded-2xl shadow-lg border border-gray-100">
+                    <div className="flex justify-between items-center mb-3 border-b border-gray-100 pb-3">
+                        <h3 className="text-xl font-bold text-gray-800">{day.name}</h3>
+                        <div className="flex space-x-2">
+                            {dayIndex !== 0 && ( 
+                                <button onClick={() => removeDay(day.id)} className="p-2 rounded-full text-red-500 hover:bg-red-50 transition-colors" title="刪除此天">
+                                    <Trash2 className="w-4 h-4" />
+                                </button>
+                            )}
+                            {/* Simple Add button for items */}
+                            <select 
+                                onChange={(e) => addItemToDay(parseInt(e.target.value), day.id)}
+                                value=""
+                                className={`text-xs p-2 rounded-full ${theme.primary} text-white appearance-none cursor-pointer focus:ring-0`}
+                            >
+                                <option value="" disabled>+ 添加地點</option>
+                                {availableItems.map(item => (
+                                    <option key={item.id} value={item.id}>{item.name}</option>
+                                ))}
+                            </select>
+                        </div>
+                    </div>
+
+                    <ol className="space-y-4 pt-2">
+                        {day.items.length === 0 ? (
+                            <p className="text-gray-400 text-sm italic">本日無行程。請從上方行程庫添加。</p>
+                        ) : (
+                            day.items.map((dayItem, index) => {
+                                const item = getItemDetails(dayItem.itemId);
+                                if (!item) return null;
+                                return (
+                                    <li 
+                                        key={item.id} 
+                                        className="flex items-start bg-gray-50 p-3 rounded-xl border border-gray-100 group cursor-pointer hover:bg-gray-100 transition-colors"
+                                        onClick={() => handleItemClick(item)} // Click to open detail view
+                                    >
+                                        <span className={`text-lg font-bold mr-3 ${theme.primaryText}`}>{index + 1}.</span>
+                                        <div className="flex-grow">
+                                            <p className="font-semibold text-gray-800">{item.name} <ChevronRight className="w-3 h-3 inline ml-1 text-gray-400" /></p>
+                                            <p className="text-xs text-gray-500 mt-0.5">{item.city} - {item.hours}</p>
+                                            <p className="text-[10px] text-gray-400 mt-1 line-clamp-1">{item.notes}</p>
+                                        </div>
+                                        <button 
+                                            onClick={(e) => { e.stopPropagation(); removeItemFromDay(item.id, day.id); }}
+                                            className="p-1 ml-3 rounded-full text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors opacity-0 group-hover:opacity-100"
+                                            title="從本日移除"
+                                        >
+                                            <X className="w-4 h-4" />
+                                        </button>
+                                    </li>
+                                );
+                            })
+                        )}
+                    </ol>
+                </div>
+            ))}
+            
+            <button 
+                onClick={addDay}
+                className={`w-full py-3 rounded-xl border-2 border-dashed ${theme.border} text-gray-500 font-medium hover:${theme.accent} transition-colors mt-6`}
+            >
+                <Plus className="w-4 h-4 inline mr-2" />
+                新增一天行程
+            </button>
+        </div>
+      </div>
+    );
+};
+
+const SettingsView = ({ theme, setTheme, categories, setCategories, setErrorMsg }) => {
+    const [newCategoryName, setNewCategoryName] = useState('');
+    const DEFAULT_CATEGORIES_IDS = DEFAULT_CATEGORIES.map(c => c.id);
+
+    const handleAddCategory = (e) => {
+        e.preventDefault();
+        if (newCategoryName.trim()) {
+            addCategory(newCategoryName.trim());
+            setNewCategoryName('');
+        }
+    };
+    
+    const addCategory = (name) => {
+      if (!name || categories.some(c => c.label === name)) return;
+      const newCat = { id: name.toLowerCase().replace(/[^a-z0-9]/g, '_'), label: `${name} 🏷️`, icon: MapPin };
+      setCategories(prev => [...prev, newCat]);
+    };
+
+    const removeCategory = (id) => {
+      if (DEFAULT_CATEGORIES_IDS.includes(id)) {
+          setErrorMsg("無法刪除預設類別 (Cannot delete default categories)");
+          setTimeout(() => setErrorMsg(null), 3000);
+          return;
+      }
+      setCategories(prev => prev.filter(c => c.id !== id));
+    };
+
+    return (
+      <div className="p-6 space-y-8 animate-fade-in">
+        <h2 className="text-2xl font-serif mb-4 text-gray-800">應用程式設置</h2>
+        
+        <section>
+            <h3 className="font-bold text-lg text-gray-700 mb-3">主題選擇</h3>
+            <div className="grid grid-cols-1 gap-4">
+              {Object.keys(THEMES).map((key) => {
+                const t = THEMES[key];
+                return (
+                  <button
+                    key={key}
+                    onClick={() => setTheme(THEMES[key])} // FIX: Added theme setting logic
+                    className={`p-4 rounded-xl border-2 flex items-center space-x-4 transition-all ${
+                      theme.id === key ? `${t.border} ${t.bg} shadow-md` : 'border-transparent bg-white shadow-sm hover:border-gray-100'
+                    }`}
+                  >
+                    <div className={`w-12 h-12 rounded-full ${t.primary}`}></div>
+                    <div className="text-left">
+                      <p className="font-bold text-lg text-gray-800">{t.name}</p>
+                      <p className="text-xs text-gray-500">Japanese Traditional Colors</p>
+                    </div>
+                    {theme.id === key && <Check className={`ml-auto w-6 h-6 ${t.primaryText}`} />}
+                  </button>
+                );
+              })}
+            </div>
+        </section>
+
+        <section>
+            <h3 className="font-bold text-lg text-gray-700 mb-3">自訂行程類別</h3>
+            <form onSubmit={handleAddCategory} className="flex space-x-2 mb-4">
+                <input
+                    type="text"
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    placeholder="輸入新類別名稱 (如: 博物館, 咖啡廳)"
+                    className="flex-grow p-3 bg-white border border-gray-200 rounded-xl outline-none text-sm"
+                />
+                <button
+                    type="submit"
+                    className={`px-4 rounded-xl ${theme.primary} text-white font-bold active:scale-95 transition-transform`}
+                >
+                    新增
+                </button>
+            </form>
+
+            <ul className="space-y-2">
+                {categories.map(cat => (
+                    <li key={cat.id} className="flex justify-between items-center p-3 bg-white rounded-xl shadow-sm border border-gray-100">
+                        <span className="text-sm text-gray-700">{cat.label}</span>
+                        {!DEFAULT_CATEGORIES_IDS.includes(cat.id) && (
+                            <button
+                                onClick={() => removeCategory(cat.id)}
+                                className="text-red-400 hover:text-red-600 p-1 rounded-full hover:bg-red-50 transition-colors"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        )}
+                        {DEFAULT_CATEGORIES_IDS.includes(cat.id) && (
+                            <span className="text-xs text-gray-400">系統預設</span>
+                        )}
+                    </li>
+                ))}
+            </ul>
+        </section>
+      </div>
+    );
+};
+
